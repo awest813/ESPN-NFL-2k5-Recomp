@@ -73,3 +73,6 @@ icall_targets.dump
 controls.ini
 nfl2k5_game.ini
 perf.data
+xbox_kernel.log
+xemu.log
+*.bak

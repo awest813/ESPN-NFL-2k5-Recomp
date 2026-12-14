@@ -214,7 +214,8 @@ async function importDisc(msg) {
   return info;
 }
 
-function mb(n) { return (n / (1024 * 1024)).toFixed(0) + ' MB'; }
+// Same rounding as the page's mb() (web/app.js).
+function mb(n) { return (n / (1024 * 1024)).toFixed(n < 10 * 1024 * 1024 ? 1 : 0) + ' MB'; }
 
 self.onmessage = async (e) => {
   try {

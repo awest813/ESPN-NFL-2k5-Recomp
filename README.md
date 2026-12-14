@@ -1,4 +1,4 @@
-[![Build check](https://github.com/BeyondTomrrow/2K5Remade/actions/workflows/build-check.yml/badge.svg?branch=master)](https://github.com/BeyondTomrrow/2K5Remade/actions/workflows/build-check.yml)
+[![Build check](https://github.com/awest813/ESPN-NFL-2k5-Recomp/actions/workflows/build-check.yml/badge.svg?branch=master)](https://github.com/awest813/ESPN-NFL-2k5-Recomp/actions/workflows/build-check.yml)
 ---
 # ESPN NFL 2K5 Native PC
 

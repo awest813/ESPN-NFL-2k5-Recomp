@@ -18,7 +18,7 @@ const KNOWN_XBE = {
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
-const state = { installed: null, importing: false, running: false };
+const state = { installed: null, importing: false, running: false, opfs: false };
 
 // ---- log ---------------------------------------------------------------------
 
@@ -107,8 +107,9 @@ function renderDisc() {
   }
   const ready = !!info && self.crossOriginIsolated && !state.importing && !state.running;
   $('play').disabled = !ready;
-  $('import-image').disabled = $('import-folder').disabled = state.importing || state.running;
-  $('remove').disabled = state.importing || state.running;
+  const busy = state.importing || state.running;
+  $('import-image').disabled = $('import-folder').disabled = busy || !state.opfs;
+  $('remove').disabled = busy || !info;
 }
 
 // ---- import ------------------------------------------------------------------
@@ -123,6 +124,13 @@ function runImport(msg) {
   const started = performance.now();
   const worker = new Worker('import-worker.js');
   return new Promise((resolve) => {
+    // A worker that fails to load or throws outside importDisc's try sends no
+    // message; report it like any other failure so the page is not left
+    // stuck in "importing".
+    worker.onerror = (e) => {
+      e.preventDefault();
+      worker.onmessage({ data: { type: 'error', message: e.message || 'the import worker failed' } });
+    };
     worker.onmessage = async (e) => {
       const m = e.data;
       if (m.type === 'progress') {
@@ -131,6 +139,7 @@ function runImport(msg) {
         $('progress-text').textContent = `${mb(m.done)} of ${mb(m.total)}` + (m.file ? ` — ${m.file}` : '');
         return;
       }
+      worker.onmessage = worker.onerror = null;
       worker.terminate();
       state.importing = false;
       $('progress').hidden = true;
@@ -152,7 +161,7 @@ function runImport(msg) {
 }
 
 async function removeDisc() {
-  if (!confirm('Remove the imported game files from this browser? Saves are kept.')) return;
+  if (!state.installed || !confirm('Remove the imported game files from this browser? Saves are kept.')) return;
   const root = await navigator.storage.getDirectory();
   await root.removeEntry(MARKER).catch(() => {});
   const original = await root.getDirectoryHandle('original', { create: true });
@@ -197,7 +206,7 @@ async function main() {
   setCheck('chk-isolation', isolated, isolated
     ? 'on (SharedArrayBuffer available)'
     : 'off — the server must send COOP/COEP headers (tools/serve-web.py does), or allow the service worker');
-  const opfs = !!(navigator.storage && navigator.storage.getDirectory);
+  const opfs = state.opfs = !!(navigator.storage && navigator.storage.getDirectory);
   setCheck('chk-opfs', opfs, opfs ? 'available' : 'missing — this browser cannot store the game files');
   await refreshStorage();
   state.installed = opfs ? await readMarker() : null;

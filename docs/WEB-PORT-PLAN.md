@@ -205,14 +205,17 @@ Creator in the browser, memory64 build.
 
 ## 7. Repository findings from the audit (not blocking)
 
-- Debug captures are committed despite `.gitignore`: `perf.data.old`
-  (5.8 MB), `probe.txt` (745 KB), `uvtrace.txt`, `watch.txt`,
-  `xbox_kernel.log`, `xemu.log`, `perf_*.txt`. Consider `git rm --cached`.
-- `src/recomp_manual.c.bak` and `src/rebuild/New Text Document.txt` are
-  stray files.
-- `config/xboxrecomp-revision.txt` says `6bfcc77…`, but the submodule is
-  pinned at `9a31daa…`. Update one so they match.
-- The README badge and clone URLs point at `BeyondTomrrow/2K5Remade`, not
-  this fork.
+Resolved:
+
+- Debug captures committed despite `.gitignore` (`perf.data.old`,
+  `probe.txt`, `uvtrace.txt`, `watch.txt`, `xbox_kernel.log`, `xemu.log`,
+  `perf_*.txt`) are untracked, and the logs and `*.bak` are now ignored.
+- The stray `src/recomp_manual.c.bak`, `src/rebuild/New Text Document.txt`
+  and `mods/presentations/NBC_SNF/layout.css.bak` are removed.
+- `config/xboxrecomp-revision.txt` matches the pinned submodule (`9a31daa…`).
+- The README build badge points at this fork.
+
+Open:
+
 - `PROJECT_STATUS.md` is 478 KB. A web-port section should go in this file
   instead.
