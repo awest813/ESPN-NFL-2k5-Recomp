@@ -720,27 +720,6 @@ index 2a21170..c7eda36 100644
      s_sg.point = SDL_CreateGPUSampler(s_sg.dev, &point);
      s_sg.white = SDL_CreateGPUTexture(s_sg.dev, &white);
      if (!s_sg.flat2d_vs || !s_sg.flat2d_fs || !s_sg.xf_vs || !s_sg.xf_fs || !s_sg.point || !s_sg.white) {
-diff --git a/src/kernel/sdlgpu/sdlgpu_vpcache.inc.c b/src/kernel/sdlgpu/sdlgpu_vpcache.inc.c
-index 7f2db68..fef2056 100644
---- a/src/kernel/sdlgpu/sdlgpu_vpcache.inc.c
-+++ b/src/kernel/sdlgpu/sdlgpu_vpcache.inc.c
-@@ -65,6 +65,8 @@ static uint32_t sg_vp_input_mask(uint32_t start)
-     return mask;
- }
- 
-+/* Only sg_vp_worker_start() below starts this, and only with glslang. */
-+#ifdef SG_HAVE_GLSLANG
- static int SDLCALL sg_vp_worker(void *arg)
- {
-     (void)arg;
-@@ -99,6 +101,7 @@ static int SDLCALL sg_vp_worker(void *arg)
-     }
-     return 0;
- }
-+#endif /* SG_HAVE_GLSLANG */
- 
- static int sg_vp_worker_start(void)
- {
 diff --git a/src/kernel/sdlgpu/webgpu/sdl_gpu_webgpu.c b/src/kernel/sdlgpu/webgpu/sdl_gpu_webgpu.c
 new file mode 100644
 index 0000000..8e624ca
@@ -4223,7 +4202,7 @@ index 6caf7ee..eccf301 100644
      struct sysinfo si;
      if (sysinfo(&si) != 0) return FALSE;
 diff --git a/src/video/fb_present.c b/src/video/fb_present.c
-index 605a947..2bd0a55 100644
+index 704b148..2bd0a55 100644
 --- a/src/video/fb_present.c
 +++ b/src/video/fb_present.c
 @@ -12,10 +12,22 @@
@@ -4282,22 +4261,6 @@ index 605a947..2bd0a55 100644
          while (SDL_PollEvent(&ev)) {
              if (ev.type == SDL_EVENT_QUIT || ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
                  fprintf(stderr, "[WINDOW] SDL quit requested -- shutting down game\n");
-@@ -351,12 +382,9 @@ static int SDLCALL fb_thread_sdl(void *data) {
-                     );
-                     fb_texture_opaque(g_fb.fallback_texture);
-                 }
--                if (!presenter(win, g_fb.ultrawide)) {
--                    SDL_SetAtomicPointer((void **)&g_fb.presenter, NULL);
--                    SDL_SetAtomicInt(&g_fb.gpu_present, 0);   /* back to the SDL_Renderer */
--                    gpu_expected_until = 0;
--                }
--
-+                /* No presenter here (this branch is presenter == NULL):
-+                 * calling it, as this used to, jumped through a null
-+                 * pointer the first time the software fallback ran. */
-                 fb_draw_sdl_fallback();
-             }
-         }
 diff --git a/templates/runtime/recomp_types.h b/templates/runtime/recomp_types.h
 index 0e3de94..97d843d 100644
 --- a/templates/runtime/recomp_types.h

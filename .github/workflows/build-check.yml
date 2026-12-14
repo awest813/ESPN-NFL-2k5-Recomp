@@ -42,6 +42,10 @@ jobs:
         with:
           submodules: recursive
 
+      # Platform-independent xboxrecomp fixes not yet in the submodule.
+      - name: Apply xboxrecomp patches
+        run: tools/apply-xboxrecomp-patches.sh
+
       - name: Install Dependencies
         run: |
           sudo apt-get update

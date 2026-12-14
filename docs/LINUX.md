@@ -9,8 +9,8 @@ builds, plus the Linux gaps listed below.
 Arch / CachyOS:
 
     sudo pacman -S --needed base-devel git cmake ninja python sdl3 openssl libepoxy
-    git clone --recursive https://github.com/BeyondTomrrow/2K5Remade.git
-    cd 2K5Remade
+    git clone --recursive https://github.com/awest813/ESPN-NFL-2k5-Recomp.git
+    cd ESPN-NFL-2k5-Recomp
 
 miniz comes from xemu's source tree (external/ is gitignored):
 
@@ -19,6 +19,16 @@ miniz comes from xemu's source tree (external/ is gitignored):
       curl -fL -o external/xemu-src/util/miniz/$f \
         https://raw.githubusercontent.com/xemu-project/xemu/master/util/miniz/$f
     done
+
+Apply the xboxrecomp fixes that are not in the submodule yet
+(`config/xboxrecomp-native.patch`; running it again changes nothing):
+
+    tools/apply-xboxrecomp-patches.sh
+
+Without them the build fails on GCC 14 and later unless the glslang library
+is installed, and the game crashes when it falls back to software
+presentation. `tools/run-linux.sh` applies them too, and rebuilds
+`build-linux-game` if it had to.
 
 Then:
 

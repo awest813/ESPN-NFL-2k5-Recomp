@@ -8,8 +8,9 @@
 # curl and python3. Pinned dependencies go to dependencies/ (gitignored):
 #   dependencies/SDL          SDL 3.2.20 source (same commit as CI)
 #   dependencies/sdl3-wasm    SDL3 built for Emscripten with pthreads
-# The xboxrecomp changes the web build needs are in config/xboxrecomp-web.patch
-# until they land in the submodule; this script applies them if missing.
+# The xboxrecomp changes the web build needs are in config/xboxrecomp-native.patch
+# and config/xboxrecomp-web.patch until they land in the submodule; this script
+# applies them if missing (tools/apply-xboxrecomp-patches.sh --web).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -27,17 +28,8 @@ done
 command -v emcc >/dev/null || { echo "emcc not found: source <emsdk>/emsdk_env.sh first" >&2; exit 1; }
 cd "$ROOT"
 
-# xboxrecomp: submodule plus the web patch.
-[ -f external/xboxrecomp/CMakeLists.txt ] || git submodule update --init external/xboxrecomp
-if git -C external/xboxrecomp apply --check ../../config/xboxrecomp-web.patch 2>/dev/null; then
-  git -C external/xboxrecomp apply ../../config/xboxrecomp-web.patch
-  echo "applied config/xboxrecomp-web.patch"
-elif git -C external/xboxrecomp apply --reverse --check ../../config/xboxrecomp-web.patch 2>/dev/null; then
-  : # already applied
-else
-  echo "config/xboxrecomp-web.patch does not apply to external/xboxrecomp ($(git -C external/xboxrecomp rev-parse --short HEAD))" >&2
-  exit 1
-fi
+# xboxrecomp: submodule plus the native and web patches.
+"$ROOT/tools/apply-xboxrecomp-patches.sh" --web
 
 # miniz from xemu's tree, as in docs/LINUX.md.
 MINIZ=external/xemu-src/util/miniz

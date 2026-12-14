@@ -40,8 +40,9 @@ The script does four things:
 - fetches and builds SDL 3.2.20 for Emscripten into `dependencies/`, at
   the same commit CI uses;
 - fetches miniz, as `docs/LINUX.md` describes;
-- applies `config/xboxrecomp-web.patch` to the submodule if it is not
-  applied yet;
+- applies `config/xboxrecomp-native.patch` and then
+  `config/xboxrecomp-web.patch` to the submodule, each if it is not applied
+  yet (`tools/apply-xboxrecomp-patches.sh --web`);
 - configures `build-web/`.
 
 `tools/test-web.sh` then runs the web tests (Node, from the same emsdk):
@@ -67,7 +68,7 @@ plus the following:
 | `src/nfl2k5_save_library.cpp` | Use `getentropy()` for save container IDs. Emscripten declares `getrandom()` but does not implement it. |
 | `src/platform/web/` | `openssl/{sha,evp,hmac}.h` and `web_crypto.c`: the two OpenSSL calls the game makes (`SHA256` for the XBE check, `HMAC(EVP_sha1())` for save signatures), checked against the FIPS 180 and RFC 2202 vectors. |
 | `src/nfl2k5_controller_art.cpp`, `src/nfl2k5_texture_packs.cpp` | Add the missing `<stdlib.h>` for `getenv`. glibc pulled it in transitively; Emscripten's libc does not. |
-| xboxrecomp, via `config/xboxrecomp-web.patch` | `platform/guest_memory.c` gets an Emscripten implementation. wasm cannot fault inside linear memory, so a checked copy is a bounds check plus `memcpy`. `nv2a_pb_exec.c` and `nv2a_gpu_sdl3.inc.c` take the checked-copy (Linux) paths on Emscripten as well. The kernel no longer requires OpenSSL there (it never called it). `platform/CMakeLists.txt` builds `guest_memory.c` for Emscripten. `win32_compat.c` gets a `GlobalMemoryStatusEx` from the wasm heap limits, because there is no `sysinfo(2)`. `sdlgpu_vpcache.inc.c` now guards `sg_vp_worker` with `SG_HAVE_GLSLANG`, like its only caller. This last fix also applies to a Linux build without the glslang library. |
+| xboxrecomp, via `config/xboxrecomp-native.patch` and `config/xboxrecomp-web.patch` | `platform/guest_memory.c` gets an Emscripten implementation. wasm cannot fault inside linear memory, so a checked copy is a bounds check plus `memcpy`. `nv2a_pb_exec.c` and `nv2a_gpu_sdl3.inc.c` take the checked-copy (Linux) paths on Emscripten as well. The kernel no longer requires OpenSSL there (it never called it). `platform/CMakeLists.txt` builds `guest_memory.c` for Emscripten. `win32_compat.c` gets a `GlobalMemoryStatusEx` from the wasm heap limits, because there is no `sysinfo(2)`. `sdlgpu_vpcache.inc.c` now guards `sg_vp_worker` with `SG_HAVE_GLSLANG`, like its only caller. That fix is in the native patch, because a Linux build without the glslang library needs it too. |
 
 ## Playing in a browser
 
@@ -347,21 +348,40 @@ read back clear, and NFL 2K5's reset site already does that through the
 `AC97_RESET_ACK` generated-code patch. On the web the trap is skipped with a
 message instead of failing boot.
 
-## The xboxrecomp patch
+## The xboxrecomp patches
 
-The submodule points at `BeyondTomrrow/xboxrecomp` (`nfl2k5-port`). Until its
-changes are committed there and the submodule is bumped, they live in
-`config/xboxrecomp-web.patch`. To regenerate the patch after editing the
-submodule:
+The submodule points at `BeyondTomrrow/xboxrecomp` (`nfl2k5-port`). Until
+these changes are committed there and the submodule is bumped, they live in
+two patches, which `tools/apply-xboxrecomp-patches.sh` applies:
+
+- `config/xboxrecomp-native.patch`: fixes for every platform. They are the
+  `SG_HAVE_GLSLANG` guard on `sg_vp_worker`, and the software fallback in
+  `video/fb_present.c` that called a null presenter. The Linux CI job and
+  `tools/run-linux.sh` apply it as well.
+- `config/xboxrecomp-web.patch`: the Emscripten port, as a diff on top of
+  the native patch.
+
+To regenerate the web patch after editing the submodule, which has both
+applied:
 
     git -C external/xboxrecomp add -A
-    git -C external/xboxrecomp diff --cached > config/xboxrecomp-web.patch
-    git -C external/xboxrecomp reset -q
+    W=$(git -C external/xboxrecomp write-tree)
+    git -C external/xboxrecomp reset -q --hard && git -C external/xboxrecomp clean -fdq
+    tools/apply-xboxrecomp-patches.sh
+    git -C external/xboxrecomp add -A
+    N=$(git -C external/xboxrecomp write-tree)
+    git -C external/xboxrecomp diff "$N" "$W" > config/xboxrecomp-web.patch
+    git -C external/xboxrecomp reset -q --hard && git -C external/xboxrecomp clean -fdq
+    tools/apply-xboxrecomp-patches.sh --web
 
-(`--cached` so new files such as `platform/wasm_fixed.c` are included.)
+The `reset --hard` steps discard the edits in the submodule. They survive
+only as the patch the commands write. A change that also matters natively
+goes in the native patch instead
+(`git -C external/xboxrecomp diff > config/xboxrecomp-native.patch` with
+only that change applied).
 
-Once the fork carries the changes, delete the patch and its step in
-`tools/build-web.sh`.
+Once the fork carries the changes, delete the patches, and delete
+`tools/apply-xboxrecomp-patches.sh` and its callers.
 
 ## Known gaps (M2 and later)
 
