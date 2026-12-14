@@ -676,7 +676,7 @@ index 0c46e27..d16bbe8 100644
                                 NULL);
      if (!s_sg.dev) {
 diff --git a/src/kernel/sdlgpu/sdlgpu_draw.inc.c b/src/kernel/sdlgpu/sdlgpu_draw.inc.c
-index 2a21170..c7eda36 100644
+index e28cb95..efe56da 100644
 --- a/src/kernel/sdlgpu/sdlgpu_draw.inc.c
 +++ b/src/kernel/sdlgpu/sdlgpu_draw.inc.c
 @@ -19,7 +19,9 @@

@@ -1,3 +1,26 @@
+diff --git a/src/kernel/sdlgpu/sdlgpu_draw.inc.c b/src/kernel/sdlgpu/sdlgpu_draw.inc.c
+index 2a21170..e28cb95 100644
+--- a/src/kernel/sdlgpu/sdlgpu_draw.inc.c
++++ b/src/kernel/sdlgpu/sdlgpu_draw.inc.c
+@@ -138,11 +138,17 @@ static int sg_index_buffer_reserve(uint32_t bytes)
+ }
+ 
+ /* Grow an array to hold `need` elements of `elem` bytes. Returns the
+- * (possibly moved) array, or NULL on failure with the old one untouched. */
++ * (possibly moved) array, or NULL on failure with the old one untouched.
++ * Never NULL on success, even for need 0: callers read NULL as failure, and
++ * a flat 2D draw needs no index bytes (and an untextured one no texel
++ * bytes), so a queue whose buffer was never allocated refused every such
++ * draw. */
+ static void *sg_grow(void *p, uint32_t *cap, uint32_t need, size_t elem) {
+     uint32_t n;
+     void *grown;
+ 
++    if (!need)
++        need = 1;
+     if (need <= *cap)
+         return p;
+     n = *cap ? *cap : 64;
 diff --git a/src/kernel/sdlgpu/sdlgpu_vpcache.inc.c b/src/kernel/sdlgpu/sdlgpu_vpcache.inc.c
 index 7f2db68..fef2056 100644
 --- a/src/kernel/sdlgpu/sdlgpu_vpcache.inc.c
@@ -39,3 +62,545 @@ index 605a947..704b148 100644
                  fb_draw_sdl_fallback();
              }
          }
+diff --git a/tests/sdlgpu_posix/CMakeLists.txt b/tests/sdlgpu_posix/CMakeLists.txt
+index d61a375..172c6be 100644
+--- a/tests/sdlgpu_posix/CMakeLists.txt
++++ b/tests/sdlgpu_posix/CMakeLists.txt
+@@ -2,12 +2,17 @@ cmake_minimum_required(VERSION 3.20)
+ project(sdlgpu_posix C)
+ # The SDL3 GPU renderer against a real Vulkan device (Mesa lavapipe is
+ # enough): clears match guest RAM byte for byte, flat 2D draws match the
+-# software rasterizer's rules.
++# software rasterizer. Built with the real executor (nv2a_pb_exec.c, which
++# includes the renderer), as tests/renderer_staging is.
++if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
++  message(FATAL_ERROR "The SDL GPU renderer check uses Linux guest-memory checks")
++endif()
+ find_package(SDL3 REQUIRED CONFIG)
++find_package(Threads REQUIRED)
+ find_program(GLSLANG glslangValidator REQUIRED)
+ set(_src ${CMAKE_CURRENT_SOURCE_DIR}/../../src/kernel/sdlgpu/shaders)
+ set(_out ${CMAKE_CURRENT_BINARY_DIR}/shaders)
+-foreach(_shader flat2d.vert flat2d.frag)
++foreach(_shader flat2d.vert flat2d.frag xf.vert xf.frag)
+     string(REPLACE "." "_" _name ${_shader})
+     add_custom_command(OUTPUT ${_out}/${_name}.h
+         COMMAND ${CMAKE_COMMAND} -E make_directory ${_out}
+@@ -15,11 +20,14 @@ foreach(_shader flat2d.vert flat2d.frag)
+         DEPENDS ${_src}/${_shader} VERBATIM)
+     list(APPEND _headers ${_out}/${_name}.h)
+ endforeach()
+-add_executable(sdlgpu_check test_main.c ${_headers})
+-target_include_directories(sdlgpu_check PRIVATE ../../src ${_out})
++add_executable(sdlgpu_check test_main.c ${_headers}
++               ../../src/platform/guest_memory.c ../../src/platform/win32_compat.c)
++target_include_directories(sdlgpu_check PRIVATE ../../src ../../src/kernel ../../src/platform ${_out})
+ target_compile_definitions(sdlgpu_check PRIVATE SG_HAVE_SHADERS=1)
+-target_link_libraries(sdlgpu_check PRIVATE SDL3::SDL3 m)
+-target_compile_options(sdlgpu_check PRIVATE -Wall -Wextra -Wno-unused-function)
++target_link_libraries(sdlgpu_check PRIVATE SDL3::SDL3 Threads::Threads m)
++target_compile_options(sdlgpu_check PRIVATE -ffunction-sections -fdata-sections -UNDEBUG)
++target_link_options(sdlgpu_check PRIVATE -Wl,--gc-sections)
++set_target_properties(sdlgpu_check PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+ enable_testing()
+ add_test(NAME sdlgpu_renderer COMMAND sdlgpu_check)
+ set_tests_properties(sdlgpu_renderer PROPERTIES TIMEOUT 120 ENVIRONMENT "SDL_VIDEO_DRIVER=offscreen")
+diff --git a/tests/sdlgpu_posix/test_main.c b/tests/sdlgpu_posix/test_main.c
+index cefbf7c..ba942f1 100644
+--- a/tests/sdlgpu_posix/test_main.c
++++ b/tests/sdlgpu_posix/test_main.c
+@@ -1,175 +1,98 @@
+ /* SDL3 GPU renderer against a real Vulkan device (Mesa lavapipe is enough).
+  *
+  * Milestone 0: GPU clears and downloads match guest RAM byte for byte.
+- * Milestone 1: flat 2D draws match a reference that follows the software
+- * rasterizer's rules (nv2a_pb_exec.c raster_triangle/shade_pixel) exactly,
+- * with two inherent exceptions:
++ * Milestone 1: flat 2D draws match the software rasterizer, with two
++ * inherent exceptions:
+  *  - blending: software truncates src*f/255 and dst*g/255 separately, the
+  *    GPU blends in floating point; they differ by up to 2 steps in 255
+  *  - pixel centres within 1/64 px of a triangle edge: software tests edges
+  *    in float (and draws a quad's shared diagonal twice), a GPU snaps
+  *    vertices to a 1/256 px grid; those pixels are not compared
+  *
+- * Supplies the executor symbols the renderer reads, then includes it. */
+-#include <SDL3/SDL.h>
+-#include <math.h>
+-#include <stdint.h>
+-#include <stdio.h>
+-#include <stdlib.h>
+-#include <string.h>
++ * The real executor (nv2a_pb_exec.c, which includes the renderer) is built
++ * into this test, as in tests/renderer_staging. Each scene is written to
++ * synthetic guest RAM as the title would leave it -- vertex arrays, a texture,
++ * the executor's register state -- then drawn twice from the same starting
++ * surface: once by sg_draw_batch, once by raster_batch, the software path
++ * the GPU must match. */
++#define _GNU_SOURCE
++#include <sys/mman.h>
++#include "../../src/kernel/nv2a_pb_exec.c"
+ 
+-/* ---- executor stand-ins ------------------------------------------------ */
+-typedef struct { int unused; } VertexAttr;
+-typedef struct { int valid, enabled; uint32_t width, height, addr_u, addr_v, color, pitch; } TexState;
+-typedef struct { uint8_t *pixels; size_t bytes; int owned; uint32_t palette[256]; int ready; } TextureSnapshot;
+-static TextureSnapshot s_texture_snapshot[4];     /* the executor's per-batch stage snapshot */
+-static struct {
+-    uint32_t color_offset, pitch, clear_color;
+-    uint32_t clip_x, clip_w, clip_y, clip_h;
+-    uint32_t idx_count;
+-    VertexAttr attr[1];
+-    TexState tex;
+-    uint32_t alpha_test, alpha_func, alpha_ref;
+-    uint32_t blend, blend_sf, blend_df, blend_eq, blend_color;
+-} s_gpu;
+-static uint32_t g_clear_rx = 0x0FFF0000u, g_clear_ry = 0x0FFF0000u;
+-static uint32_t g_color_mask = 0x01010101u;
+-static uint8_t *g_ram;
+-static void *xbox_GetMemoryOffset(void) { return g_ram; }
+-static void *xbox_FramebufferWindowHwnd(void) { return (void *)1; }
+-static uint32_t dma_resolve(uint32_t offset) { return offset; }
+-static uint32_t surface_bpp(void) { return s_gpu.clip_w ? s_gpu.pitch / s_gpu.clip_w : 0; }
+-static void comb_unpack(uint32_t c, float v[4])
+-{
+-    v[0] = (float)((c >> 16) & 0xFF) / 255.0f; v[1] = (float)((c >> 8) & 0xFF) / 255.0f;
+-    v[2] = (float)(c & 0xFF) / 255.0f;         v[3] = (float)(c >> 24) / 255.0f;
+-}
++/* ---- host stand-ins: guest RAM and the window ---------------------------- */
++#define GUEST_SIZE (32u << 20)
++static unsigned char *guest;
++uint32_t g_xbox_image_lo, g_xbox_image_hi;
++uint32_t g_xbox_contig_size;
++ptrdiff_t xbox_GetMemoryOffset(void) { return (ptrdiff_t)guest; }
++uint32_t xbox_ContiguousAllocatedBytes(void) { return 0; }
++/* The renderer creates its device once the game window exists; no window is
++ * needed for that, only the signal. Presenting is off (RECOMP_SDLGPU_PRESENT=0),
++ * so flips download into guest RAM. */
++void *xbox_FramebufferWindowHwnd(void) { return (void *)1; }
++void xbox_FramebufferSetGpuPresenter(int (*fn)(void *window, int letterbox)) { (void)fn; }
++uint32_t xbox_FramebufferWindowVa(void) { return 0; }   /* reached only when presenting */
+ 
+-/* A scene: triangles with their flat colour, positions and texel coords. */
+-typedef struct { float p[3][2], uv[3][2]; uint32_t argb; int textured; } Tri;
+-static Tri g_tris[8];
+-static int g_ntris;
+-static uint32_t *g_texels;                       /* ARGB, g_tex_w x g_tex_h */
++/* Guest layout */
++#define VB_ADDR   0x00010000u               /* vertex array */
++#define TEX_ADDR  0x00020000u               /* 8x8 A8R8G8B8 texture */
++#define CLEAR_FB  0x00100000u               /* 640x480 clear target */
++#define DRAW_FB   0x00400000u               /* 320x240 draw target, padded rows */
+ 
+-static int batch_is_screen_space(void) { return 1; }
+-typedef void (*BatchTriFn)(void *ctx, uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb);
+-static void batch_triangles(BatchTriFn emit, void *ctx)
+-{
+-    for (int t = 0; t < g_ntris; t++)
+-        emit(ctx, (uint32_t)t * 3, (uint32_t)t * 3 + 1, (uint32_t)t * 3 + 2, g_tris[t].argb);
+-}
+-static int fetch_attr(const VertexAttr *a, uint32_t i, float out[4])
+-{
+-    (void)a; out[0] = g_tris[i / 3].p[i % 3][0]; out[1] = g_tris[i / 3].p[i % 3][1]; out[2] = 0; out[3] = 1;
+-    return 1;
+-}
+-static int fetch_texcoord(uint32_t i, float uv[2])
+-{
+-    if (!g_tris[i / 3].textured) return 0;
+-    uv[0] = g_tris[i / 3].uv[i % 3][0]; uv[1] = g_tris[i / 3].uv[i % 3][1];
+-    return 1;
+-}
+-static uint32_t wrap_coord(uint32_t c, uint32_t size, uint32_t mode)
+-{
+-    if (!size) return 0;
+-    if (mode == 1) return c % size;
+-    return c >= size ? size - 1 : c;
+-}
+-static int sample_texture(uint32_t u, uint32_t v, uint32_t *argb)
+-{
+-    if (!s_gpu.tex.valid) return 0;
+-    u = wrap_coord(u, s_gpu.tex.width, s_gpu.tex.addr_u);
+-    v = wrap_coord(v, s_gpu.tex.height, s_gpu.tex.addr_v);
+-    *argb = g_texels[v * s_gpu.tex.width + u];
+-    return 1;
+-}
++/* One vertex as the arrays below describe it: position float4 (attribute 0),
++ * diffuse D3DCOLOR (3), texcoord float2 (9). */
++typedef struct { float pos[4]; uint32_t diffuse; float uv[2]; } Vertex;
++#define VERTEX_STRIDE ((uint32_t)sizeof(Vertex))
+ 
+-#include "kernel/sdlgpu/sdlgpu.inc.c"
++/* A scene: triangles with their flat colour, positions and texel coords. */
++typedef struct { float p[3][2], uv[3][2]; uint32_t argb; } Tri;
++static Tri g_tris[8];
++static int g_ntris, g_textured;
+ 
+-/* ---- reference: the software path's rules, line for line ------------- */
+-static uint8_t *g_ref;                           /* reference copy of guest RAM */
+-static uint8_t g_edge[1024 * 1024];              /* pixel centre lies on an edge */
++static uint8_t *g_start;                    /* the surface before the draw */
++static uint8_t *g_soft;                     /* the software path's result */
++static uint8_t g_edge[1024 * 1024];         /* pixel centre lies on an edge */
+ 
+-static uint32_t modulate(uint32_t t, uint32_t c)
++/* Writes the scene's vertices to guest RAM and points the executor at them,
++ * as an indexed triangle list. */
++static void load_scene(void)
+ {
+-    uint32_t out = 0;
+-    for (int sh = 0; sh < 32; sh += 8)
+-        out |= ((((t >> sh) & 0xFF) * ((c >> sh) & 0xFF) + 127) / 255) << sh;
+-    return out;
+-}
+-static uint32_t ref_factor(uint32_t f, const uint32_t s[4], const uint32_t d[4], int ch)
+-{
+-    switch (f) {
+-    case 0x0000: return 0;            case 0x0001: return 255;
+-    case 0x0302: return s[3];         case 0x0303: return 255 - s[3];
+-    case 0x0304: return d[3];         case 0x0305: return 255 - d[3];
+-    default:     return 255;
+-    }
+-    (void)ch;
+-}
+-static void ref_shade(int x, int y, uint32_t src)
+-{
+-    uint32_t *px = (uint32_t *)(g_ref + s_gpu.color_offset + (size_t)y * s_gpu.pitch) + x;
+-    uint32_t a = src >> 24;
+-    if (s_gpu.alpha_test && s_gpu.alpha_func == 0x0204 && !(a > s_gpu.alpha_ref)) return;
+-    if (s_gpu.blend) {
+-        uint32_t sv[4] = { (src >> 16) & 0xFF, (src >> 8) & 0xFF, src & 0xFF, a };
+-        uint32_t dv[4] = { (*px >> 16) & 0xFF, (*px >> 8) & 0xFF, *px & 0xFF, *px >> 24 };
+-        uint32_t out = 0;
+-        for (int ch = 0; ch < 4; ch++) {
+-            int32_t v = (int32_t)(sv[ch] * ref_factor(s_gpu.blend_sf, sv, dv, ch) / 255)
+-                      + (int32_t)(dv[ch] * ref_factor(s_gpu.blend_df, sv, dv, ch) / 255);
+-            if (v > 255) v = 255;
+-            out |= (uint32_t)v << (ch == 3 ? 24 : 16 - 8 * ch);
++    Vertex *vb = (Vertex *)(guest + VB_ADDR);
++    memset(s_gpu.attr, 0, sizeof s_gpu.attr);
++    s_gpu.attr[0] = (VertexAttr){ VB_ADDR, 2, 4, VERTEX_STRIDE };
++    s_gpu.attr[3] = (VertexAttr){ VB_ADDR + 16, 0, 4, VERTEX_STRIDE };
++    if (g_textured)
++        s_gpu.attr[9] = (VertexAttr){ VB_ADDR + 20, 2, 2, VERTEX_STRIDE };
++    for (int t = 0; t < g_ntris; t++)
++        for (int k = 0; k < 3; k++) {
++            Vertex *v = &vb[t * 3 + k];
++            v->pos[0] = g_tris[t].p[k][0]; v->pos[1] = g_tris[t].p[k][1];
++            v->pos[2] = 0.0f; v->pos[3] = 1.0f;
++            v->diffuse = g_tris[t].argb;
++            v->uv[0] = g_tris[t].uv[k][0]; v->uv[1] = g_tris[t].uv[k][1];
+         }
+-        src = out;
+-    }
+-    if (g_color_mask != 0x01010101u) {
+-        uint32_t keep = 0;
+-        if (!(g_color_mask & 0x00000001u)) keep |= 0x000000FFu;
+-        if (!(g_color_mask & 0x00000100u)) keep |= 0x0000FF00u;
+-        if (!(g_color_mask & 0x00010000u)) keep |= 0x00FF0000u;
+-        if (!(g_color_mask & 0x01000000u)) keep |= 0xFF000000u;
+-        src = (*px & keep) | (src & ~keep);
+-    }
+-    *px = src;
++    s_gpu.prim = NV_PRIM_TRIANGLES;
++    s_gpu.idx_count = (uint32_t)g_ntris * 3;
++    for (uint32_t i = 0; i < s_gpu.idx_count; i++)
++        s_gpu.idx[i] = (uint16_t)i;
+ }
+-static void ref_draw(void)
++
++/* Pixels whose centre lies within 1/64 px of a triangle edge. */
++static void mark_edges(void)
+ {
++    memset(g_edge, 0, sizeof g_edge);
+     for (int t = 0; t < g_ntris; t++) {
+         const float *a = g_tris[t].p[0], *b = g_tris[t].p[1], *c = g_tris[t].p[2];
+-        float area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+-        int minx = (int)floorf(fminf(a[0], fminf(b[0], c[0]))), maxx = (int)ceilf(fmaxf(a[0], fmaxf(b[0], c[0])));
+-        int miny = (int)floorf(fminf(a[1], fminf(b[1], c[1]))), maxy = (int)ceilf(fmaxf(a[1], fmaxf(b[1], c[1])));
+         float len[3] = { hypotf(b[0] - a[0], b[1] - a[1]), hypotf(c[0] - b[0], c[1] - b[1]),
+                          hypotf(a[0] - c[0], a[1] - c[1]) };
+-        if (area == 0.0f) continue;
+-        if (minx < (int)s_gpu.clip_x) minx = (int)s_gpu.clip_x;
+-        if (miny < (int)s_gpu.clip_y) miny = (int)s_gpu.clip_y;
+-        if (maxx > (int)(s_gpu.clip_x + s_gpu.clip_w)) maxx = (int)(s_gpu.clip_x + s_gpu.clip_w);
+-        if (maxy > (int)(s_gpu.clip_y + s_gpu.clip_h)) maxy = (int)(s_gpu.clip_y + s_gpu.clip_h);
+-        for (int y = miny; y < maxy; y++)
+-            for (int x = minx; x < maxx; x++) {
++        for (int y = 0; y < 1024; y++)
++            for (int x = 0; x < 1024; x++) {
+                 float px = x + 0.5f, py = y + 0.5f;
+                 float w0 = (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0]);
+                 float w1 = (c[0] - b[0]) * (py - b[1]) - (c[1] - b[1]) * (px - b[0]);
+                 float w2 = (a[0] - c[0]) * (py - c[1]) - (a[1] - c[1]) * (px - c[0]);
+                 if (fabsf(w0) < len[0] / 64 || fabsf(w1) < len[1] / 64 || fabsf(w2) < len[2] / 64)
+-                    g_edge[y * 1024 + x] = 1;          /* within 1/64 px of an edge */
+-                if (!((w0 >= 0 && w1 >= 0 && w2 >= 0) || (w0 <= 0 && w1 <= 0 && w2 <= 0))) continue;
+-                if (g_tris[t].textured && s_gpu.tex.valid) {
+-                    const float (*uv)[2] = g_tris[t].uv;
+-                    float su = (w1 * uv[0][0] + w2 * uv[1][0] + w0 * uv[2][0]) / area;
+-                    float sv = (w1 * uv[0][1] + w2 * uv[1][1] + w0 * uv[2][1]) / area;
+-                    uint32_t texel;
+-                    if (su < 0) su = 0;
+-                    if (sv < 0) sv = 0;
+-                    if (sample_texture((uint32_t)su, (uint32_t)sv, &texel)) {
+-                        ref_shade(x, y, modulate(texel, g_tris[t].argb));
+-                        continue;
+-                    }
+-                }
+-                ref_shade(x, y, g_tris[t].argb);
++                    g_edge[y * 1024 + x] = 1;
+             }
+     }
+ }
+@@ -185,144 +108,197 @@ static void target(uint32_t off, uint32_t w, uint32_t h, uint32_t pitch)
+ }
+ 
+ static void quad(int t, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1,
+-                 uint32_t argb, int textured)
++                 uint32_t argb)
+ {
+-    Tri a = { { {x0, y0}, {x1, y0}, {x1, y1} }, { {u0, v0}, {u1, v0}, {u1, v1} }, argb, textured };
+-    Tri b = { { {x0, y0}, {x1, y1}, {x0, y1} }, { {u0, v0}, {u1, v1}, {u0, v1} }, argb, textured };
++    Tri a = { { {x0, y0}, {x1, y0}, {x1, y1} }, { {u0, v0}, {u1, v0}, {u1, v1} }, argb };
++    Tri b = { { {x0, y0}, {x1, y1}, {x0, y1} }, { {u0, v0}, {u1, v1}, {u0, v1} }, argb };
+     g_tris[t] = a; g_tris[t + 1] = b;
+ }
+ 
+-/* Fill the surface (guest and reference) with a gradient, draw the scene on
+- * the GPU and in the reference, compare. */
++/* The software path for the loaded batch, as draw_primitive runs it. */
++static void draw_software(void)
++{
++    surface_stage_reset();
++    if (!snapshot_textures()) { printf("FAIL: software: texture not readable\n"); fails++; return; }
++    raster_batch();
++    if (!surface_stage_flush(guest)) { printf("FAIL: software: surface write-back failed\n"); fails++; }
++    surface_stage_reset();
++}
++
++/* The GPU path: 1 if the renderer took the batch (and the frame is back in
++ * guest RAM), 0 if it left it to software. */
++static int draw_gpu(void)
++{
++    int taken;
++    surface_stage_reset();
++    if (!snapshot_textures())
++        return 0;
++    taken = sg_draw_batch(1);
++    sg_flip();
++    surface_stage_reset();
++    return taken;
++}
++
++/* Fill the surface with a gradient, draw the scene in software and on the
++ * GPU from that same start, compare. */
+ static int run_scene(const char *name, int tolerance)
+ {
+     const uint32_t off = s_gpu.color_offset, w = s_gpu.clip_x + s_gpu.clip_w, h = s_gpu.clip_y + s_gpu.clip_h;
++    const size_t bytes = (size_t)s_gpu.pitch * h;
+     int bad = 0;
+     for (uint32_t y = 0; y < h; y++)
+         for (uint32_t x = 0; x < w; x++) {
+             uint32_t v = 0x80000000u | (x * 255 / w) << 16 | (y * 255 / h) << 8 | 0x40;
+-            memcpy(g_ram + off + (size_t)y * s_gpu.pitch + x * 4, &v, 4);
++            memcpy(guest + off + (size_t)y * s_gpu.pitch + x * 4, &v, 4);
+         }
+-    memcpy(g_ref + off, g_ram + off, (size_t)s_gpu.pitch * h);
+-    memset(g_edge, 0, sizeof g_edge);
++    memcpy(g_start, guest + off, bytes);
++    load_scene();
++    mark_edges();
++
++    draw_software();
++    memcpy(g_soft, guest + off, bytes);
++    memcpy(guest + off, g_start, bytes);
+     for (int i = 0; i < SG_MAX_SURFACES; i++)        /* the title wrote the surface */
+         if (s_sg.surf[i].color) s_sg.surf[i].owner = SG_OWNER_GUEST;
+-
+-    s_gpu.idx_count = (uint32_t)g_ntris * 3;
+-    int taken = sg_draw_batch(1);
+-    sg_flip();
+-    ref_draw();
+-    if (!taken) { printf("FAIL: %s: GPU did not take the batch\n", name); fails++; return 0; }
++    if (!draw_gpu()) {
++        printf("FAIL: %s: GPU did not take the batch (screen space %d; fallbacks:", name, batch_is_screen_space());
++        for (int i = 0; i < (int)(sizeof s_sg_stats.why / sizeof s_sg_stats.why[0]); i++)
++            if (s_sg_stats.why[i]) printf(" %s=%u", k_sg_fallback_names[i], (unsigned)s_sg_stats.why[i]);
++        printf(")\n");
++        fails++;
++        return 0;
++    }
+ 
+     for (uint32_t y = 0; y < h; y++)
+         for (uint32_t x = 0; x < w; x++) {
+-            const uint8_t *g = g_ram + off + (size_t)y * s_gpu.pitch + x * 4;
+-            const uint8_t *r = g_ref + off + (size_t)y * s_gpu.pitch + x * 4;
++            const uint8_t *g = guest + off + (size_t)y * s_gpu.pitch + x * 4;
++            const uint8_t *r = g_soft + (size_t)y * s_gpu.pitch + x * 4;
+             if (g_edge[y * 1024 + x]) continue;
+             for (int ch = 0; ch < 4; ch++)
+                 if (abs((int)g[ch] - (int)r[ch]) > tolerance) {
+                     if (bad++ < 3)
+-                        printf("  %s: (%u,%u) gpu %02X%02X%02X%02X ref %02X%02X%02X%02X\n", name, x, y,
++                        printf("  %s: (%u,%u) gpu %02X%02X%02X%02X software %02X%02X%02X%02X\n", name, x, y,
+                                g[3], g[2], g[1], g[0], r[3], r[2], r[1], r[0]);
+                     break;
+                 }
+         }
+-    CHECK(bad == 0, "%s: %d pixels differ from the software rules", name, bad);
++    CHECK(bad == 0, "%s: %d pixels differ from the software path", name, bad);
+     return bad == 0;
+ }
+ 
++static uint32_t pixel_at(uint32_t off, uint32_t pitch, uint32_t x, uint32_t y)
++{
++    uint32_t px;
++    memcpy(&px, guest + off + (size_t)y * pitch + x * 4, 4);
++    return px;
++}
++
+ int main(void)
+ {
+     setenv("RECOMP_SDLGPU", "1", 1);
++    setenv("RECOMP_SDLGPU_PRESENT", "0", 1);
+     if (!SDL_Init(SDL_INIT_VIDEO)) { printf("SDL_Init: %s\n", SDL_GetError()); return 2; }
+-    g_ram = calloc(1, 16u << 20);
+-    g_ref = calloc(1, 16u << 20);
++    guest = mmap(NULL, GUEST_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    g_start = calloc(1, 4u << 20);
++    g_soft = calloc(1, 4u << 20);
++    if (guest == MAP_FAILED || !g_start || !g_soft) { printf("out of memory\n"); return 2; }
+ 
+     /* ---- milestone 0: clears ---- */
+-    target(0x100000, 640, 480, 640 * 4);
+-    memset(g_ram + 0x100000, 0x5A, 640 * 480 * 4);
++    target(CLEAR_FB, 640, 480, 640 * 4);
++    memset(guest + CLEAR_FB, 0x5A, 640 * 480 * 4);
+     s_gpu.clear_color = 0xFF2040C0u;
+     CHECK(sg_clear(0xF0) == 1, "full colour clear not taken by the GPU");
+     sg_flip();
+-    {
+-        uint32_t px; memcpy(&px, g_ram + 0x100000 + 300 * 2560 + 200 * 4, 4);
+-        CHECK(px == 0xFF2040C0u, "clear colour wrong: %08X", px);
+-    }
+-    CHECK(sg_clear(0xF3) == 0, "colour+depth clear should fall back");
++    CHECK(pixel_at(CLEAR_FB, 2560, 200, 300) == 0xFF2040C0u, "clear colour wrong: %08X",
++          pixel_at(CLEAR_FB, 2560, 200, 300));
++    s_gpu.clear_color = 0xFF10E030u;
++    CHECK(sg_clear(0xF3) == 1, "colour + depth/stencil clear not taken by the GPU");
++    sg_flip();
++    CHECK(pixel_at(CLEAR_FB, 2560, 639, 479) == 0xFF10E030u, "colour + depth clear colour wrong: %08X",
++          pixel_at(CLEAR_FB, 2560, 639, 479));
++    CHECK(sg_clear(0x30) == 0, "channel-subset clear should fall back");
+     g_clear_rx = (100u << 16) | 10u;
+     CHECK(sg_clear(0xF0) == 0, "partial-rectangle clear should fall back");
+     g_clear_rx = 0x0FFF0000u;
+ 
+     /* ---- milestone 1: flat 2D draws on a 320x240 target ---- */
+-    target(0x400000, 320, 240, 1536);              /* padded rows, like the title */
+-    static uint32_t tex[8 * 8];
++    target(DRAW_FB, 320, 240, 1536);               /* padded rows, like the title */
++    uint32_t *tex = (uint32_t *)(guest + TEX_ADDR);
+     for (int i = 0; i < 64; i++)                   /* checker with varying alpha */
+         tex[i] = (((i % 8) + (i / 8)) & 1) ? 0xFFE03010u : (uint32_t)(0x20 + i * 3) << 24 | 0x1080F0u;
+-    g_texels = tex;
+ 
+-    g_ntris = 2; quad(0, 10, 20, 110, 70, 0, 0, 0, 0, 0xFF336699u, 0);
++    g_textured = 0;
++    g_ntris = 2; quad(0, 10, 20, 110, 70, 0, 0, 0, 0, 0xFF336699u);
+     run_scene("orientation + solid quad", 0);
+-    {
+-        uint32_t px; memcpy(&px, g_ram + 0x400000 + 25 * 1536 + 15 * 4, 4);
+-        CHECK(px == 0xFF336699u, "quad not at its top-left position (y flipped?): %08X", px);
+-    }
++    CHECK(pixel_at(DRAW_FB, 1536, 15, 25) == 0xFF336699u, "quad not at its top-left position (y flipped?): %08X",
++          pixel_at(DRAW_FB, 1536, 15, 25));
+ 
+-    s_gpu.tex = (TexState){ 1, 1, 8, 8, 1, 1, 0x12, 32 };   /* A8R8G8B8, wrap both axes */
+-    s_texture_snapshot[0] = (TextureSnapshot){ (uint8_t *)tex, sizeof tex, 0, { 0 }, 1 };
+-    g_ntris = 2; quad(0, 0, 0, 64, 48, -3.5f, 0, 28.5f, 24, 0xC0FFFFFFu, 1);
++    /* A8R8G8B8 (linear: texel coordinates), wrap both axes */
++    s_gpu.tex = (Texture){ .offset = TEX_ADDR, .width = 8, .height = 8, .pitch = 32, .color = 0x12,
++                           .addr_u = 1, .addr_v = 1, .enabled = 1, .valid = 1 };
++    g_textured = 1;
++    g_ntris = 2; quad(0, 0, 0, 64, 48, -3.5f, 0, 28.5f, 24, 0xC0FFFFFFu);
+     run_scene("textured, wrapped, modulated, negative u clamps", 0);
+ 
+     s_gpu.tex.addr_u = s_gpu.tex.addr_v = 3;        /* clamp */
+-    g_ntris = 2; quad(0, 100, 100, 180, 160, 0, 0, 16, 12, 0xFFFFFFFFu, 1);
++    g_ntris = 2; quad(0, 100, 100, 180, 160, 0, 0, 16, 12, 0xFFFFFFFFu);
+     run_scene("textured, clamped", 0);
+ 
+     s_gpu.tex.addr_u = s_gpu.tex.addr_v = 1;
+     s_gpu.alpha_test = 1; s_gpu.alpha_func = 0x0204; s_gpu.alpha_ref = 0x80;
+-    g_ntris = 2; quad(0, 20, 120, 120, 200, 0, 0, 8, 8, 0xFFFFFFFFu, 1);
++    g_ntris = 2; quad(0, 20, 120, 120, 200, 0, 0, 8, 8, 0xFFFFFFFFu);
+     run_scene("alpha test GREATER 0x80", 0);
+     s_gpu.alpha_test = 0;
+ 
+     s_gpu.blend = 1; s_gpu.blend_sf = 0x0302; s_gpu.blend_df = 0x0303; s_gpu.blend_eq = 0x8006;
+-    g_ntris = 2; quad(0, 40, 30, 300, 220, 0, 0, 24, 16, 0x80FFFFFFu, 1);
++    g_ntris = 2; quad(0, 40, 30, 300, 220, 0, 0, 24, 16, 0x80FFFFFFu);
+     run_scene("alpha blend over existing content", 2);
+     s_gpu.blend = 0;
+ 
+-    s_gpu.tex.valid = 0;
+-    g_ntris = 2; quad(0, -50, -40, 400, 300, 0, 0, 0, 0, 0xFF00FF00u, 0);
++    s_gpu.tex.valid = 0; g_textured = 0;
++    g_ntris = 2; quad(0, -50, -40, 400, 300, 0, 0, 0, 0, 0xFF00FF00u);
+     run_scene("geometry beyond the surface edges", 0);
+ 
+     g_color_mask = 0x00010000u;                     /* red only */
+-    g_ntris = 2; quad(0, 0, 0, 320, 240, 0, 0, 0, 0, 0xFF123456u, 0);
++    g_ntris = 2; quad(0, 0, 0, 320, 240, 0, 0, 0, 0, 0xFF123456u);
+     run_scene("colour write mask", 0);
+     g_color_mask = 0x01010101u;
+ 
+     g_ntris = 1;
+-    g_tris[0] = (Tri){ { {5.3f, 7.1f}, {290.7f, 30.2f}, {120.4f, 230.9f} }, { {0} }, 0xFF8040C0u, 0 };
++    g_tris[0] = (Tri){ { {5.3f, 7.1f}, {290.7f, 30.2f}, {120.4f, 230.9f} }, { {0} }, 0xFF8040C0u };
+     run_scene("diagonal triangle", 0);
+ 
+     /* Texture cache: the same bytes are not uploaded again; changed bytes are. */
+-    s_gpu.tex.valid = 1; s_gpu.tex.addr_u = s_gpu.tex.addr_v = 1;
+-    g_ntris = 2; quad(0, 0, 0, 32, 32, 0, 0, 8, 8, 0xFFFFFFFFu, 1);
++    s_gpu.tex.valid = 1; s_gpu.tex.addr_u = s_gpu.tex.addr_v = 1; g_textured = 1;
++    g_ntris = 2; quad(0, 0, 0, 32, 32, 0, 0, 8, 8, 0xFFFFFFFFu);
+     run_scene("texture cache: first use", 0);
+     {
+         SgTextureUse use;
+-        CHECK(sg_texture_stage0(&use) == 1 && use.upload == NULL, "unchanged texture was decoded again");
++        CHECK(snapshot_textures() && sg_texture_stage0(&use) == 1 && use.upload == NULL,
++              "unchanged texture was decoded again");
+     }
+-    tex[9] = 0xFF00FF00u;                            /* the title rewrote one texel in place */
++    /* The title rewrites one texel in place for its next frame. Textures read
++     * straight from guest RAM are hashed once per frame (s_sg_hash_memo), so
++     * the change is seen from the next flip on. */
++    tex[9] = 0xFF00FF00u;
++    sg_flip();
+     {
+         SgTextureUse use;
+-        CHECK(sg_texture_stage0(&use) == 1 && use.upload != NULL, "changed texture served stale from the cache");
++        CHECK(snapshot_textures() && sg_texture_stage0(&use) == 1 && use.upload != NULL,
++              "changed texture served stale from the cache");
+     }
+     run_scene("texture cache: rewritten texel", 0);
+-    s_gpu.tex.valid = 0;
++    s_gpu.tex.valid = 0; g_textured = 0;
+ 
+     s_gpu.blend = 1; s_gpu.blend_sf = 0x8003; s_gpu.blend_df = 0x0303;
+-    g_ntris = 2; quad(0, 0, 0, 10, 10, 0, 0, 0, 0, 0xFFFFFFFFu, 0);
+-    s_gpu.idx_count = 6;
+-    CHECK(sg_draw_batch(1) == 0, "CONSTANT_ALPHA blend should fall back");
++    g_ntris = 2; quad(0, 0, 0, 10, 10, 0, 0, 0, 0, 0xFFFFFFFFu);
++    load_scene();
++    CHECK(draw_gpu() == 0, "CONSTANT_ALPHA blend should fall back");
+     s_gpu.blend = 0;
+ 
+     printf("%s (driver %s)\n", fails ? "FAILED" : "ALL PASS", s_sg.dev ? SDL_GetGPUDeviceDriver(s_sg.dev) : "none");
++    for (int i = 0; i < 4; i++)
++        if (s_texture_snapshot[i].owned) free(s_texture_snapshot[i].pixels);
+     SDL_Quit();
+     return fails != 0;
+ }

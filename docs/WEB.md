@@ -354,10 +354,19 @@ The submodule points at `BeyondTomrrow/xboxrecomp` (`nfl2k5-port`). Until
 these changes are committed there and the submodule is bumped, they live in
 two patches, which `tools/apply-xboxrecomp-patches.sh` applies:
 
-- `config/xboxrecomp-native.patch`: fixes for every platform. They are the
-  `SG_HAVE_GLSLANG` guard on `sg_vp_worker`, and the software fallback in
-  `video/fb_present.c` that called a null presenter. The Linux CI job and
-  `tools/run-linux.sh` apply it as well.
+- `config/xboxrecomp-native.patch`: fixes for every platform, applied by
+  the Linux CI job and `tools/run-linux.sh` as well:
+  - the `SG_HAVE_GLSLANG` guard on `sg_vp_worker`;
+  - the software fallback in `video/fb_present.c`, which called a null
+    presenter;
+  - `sg_grow` in `sdlgpu_draw.inc.c`, which returned NULL ("out of memory")
+    for an empty request, so the SDL GPU renderer refused flat 2D draws
+    until some other draw had allocated the queue's index and texel
+    buffers;
+  - `tests/sdlgpu_posix`, rebuilt on the real executor. It had stood in for
+    executor internals that the renderer outgrew, so it stopped compiling.
+    It now compares each GPU draw with the software rasterizer's output for
+    the same guest RAM.
 - `config/xboxrecomp-web.patch`: the Emscripten port, as a diff on top of
   the native patch.
 
