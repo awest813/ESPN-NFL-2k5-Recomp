@@ -1,4 +1,4 @@
-import struct,json,sys
+import struct,json
 from capstone import Cs, CS_ARCH_X86, CS_MODE_32
 d=open('original/disc/default.xbe','rb').read()
 base=struct.unpack_from('<I',d,0x104)[0]; nsec=struct.unpack_from('<I',d,0x11C)[0]; sh=struct.unpack_from('<I',d,0x120)[0]-base

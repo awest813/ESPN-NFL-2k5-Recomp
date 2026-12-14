@@ -1,4 +1,4 @@
-import socket,struct,select
+import socket,select
 HOST,PORT='127.0.0.1',1234; ADDR=0x0048ED4D
 def checksum(data): return sum(data)&0xff
 def packet(sock):

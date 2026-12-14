@@ -6,6 +6,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+/* Protections change below: guest_memory.c caches which pages are accessible,
+ * so each change is followed by xbox_guest_memory_protection_changed(), as
+ * guest_memory.h requires (the runtime does the same in win32_compat.c). */
 int main(void)
 {
     size_t page=(size_t)sysconf(_SC_PAGESIZE);
@@ -19,7 +22,9 @@ int main(void)
     assert(xbox_guest_memory_read((uintptr_t)memory,4,copy,sizeof copy));
     assert(memcmp(data,copy,sizeof data)==0);
     assert(mprotect(memory+page,page,PROT_READ)==0);
+    xbox_guest_memory_protection_changed();
     assert(mprotect(memory+page*2,page,PROT_NONE)==0);
+    xbox_guest_memory_protection_changed();
     assert(xbox_guest_memory_read((uintptr_t)memory,page,copy,sizeof copy));
     assert(!xbox_guest_memory_write((uintptr_t)memory,page,data,sizeof data));
     assert(!xbox_guest_memory_read((uintptr_t)memory,page*2,copy,sizeof copy));
@@ -35,6 +40,7 @@ int main(void)
     assert(xbox_guest_memory_read((uintptr_t)memory,0,NULL,0));
     assert(xbox_guest_memory_write((uintptr_t)memory,0,NULL,0));
     assert(munmap(memory+page*2,page)==0);
+    xbox_guest_memory_protection_changed();
     assert(!xbox_guest_memory_read((uintptr_t)memory,page*2,copy,sizeof copy));
     assert(!xbox_guest_memory_write((uintptr_t)memory,page*2,data,sizeof data));
     assert(sigaction(SIGSEGV,NULL,&after)==0);
