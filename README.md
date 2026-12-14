@@ -325,6 +325,9 @@ The release needs Inno Setup 7 and Python 3 with PyInstaller, Pillow and NumPy
 `build-release.ps1` ship, and only as recipes: files built from a disc never
 go into the installer.
 
+Other platforms have their own guides: Linux in [docs/LINUX.md](docs/LINUX.md),
+and the experimental WebAssembly (browser) build in [docs/WEB.md](docs/WEB.md).
+
 More technical information is available in [PROJECT_STATUS.md](PROJECT_STATUS.md)
 and the documents under [`docs/`](docs/), including the day-by-day work logs.
 
